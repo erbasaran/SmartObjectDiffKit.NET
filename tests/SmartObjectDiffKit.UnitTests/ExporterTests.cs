@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using SmartObjectDiffKit.Exporters;
 using SmartObjectDiffKit.UnitTests.TestModels;
 

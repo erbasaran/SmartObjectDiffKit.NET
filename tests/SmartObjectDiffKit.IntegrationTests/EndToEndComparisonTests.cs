@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using SmartObjectDiffKit.Configuration;
 
 namespace SmartObjectDiffKit.IntegrationTests;

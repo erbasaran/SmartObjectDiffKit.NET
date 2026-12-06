@@ -17,7 +17,7 @@ Optimized for low allocation and high throughput, it is ideal for audit logging,
 - ⚡ **High Performance**: Compiles and caches reflection getters and type metadata to minimize runtime overhead.
 - 🔀 **Order-Insensitive Matching**: Match collection elements structurally or by key, disregarding their index position.
 - 📝 **Multiple Exporters**: Generate output in **JSON**, **XML**, **Markdown**, **HTML**, **CSV**, **Plain Text**, and **Console Colorized** formats.
-- 🛡️ **Zero Dependencies**: Core library targets **.NET Standard 2.0** with no external dependencies.
+- 🛡️ **Lightweight & Dependency-Minimal**: Core library multi-targets **.NET Standard 2.0** and **.NET 10.0** (zero external dependencies on .NET 10).
 - 🔄 **Circular Reference Detection**: Built-in protection against infinite recursion.
 
 ---
@@ -222,7 +222,7 @@ The library is completely thread-safe and optimized for production environments:
 
 ## Target Frameworks
 
-- **SmartObjectDiffKit** (Core Library): `.NET Standard 2.0` (Runs on .NET Core, .NET 5/6/7/8/9/10, and .NET Framework 4.6.1+).
+- **SmartObjectDiffKit** (Core Library): `.NET Standard 2.0` & `.NET 10.0` (Runs on .NET Core, .NET 5/6/7/8/9/10, and .NET Framework 4.6.2+).
 - **Benchmarks, Samples, and Tests**: `.NET 10.0`.
 
 ---
