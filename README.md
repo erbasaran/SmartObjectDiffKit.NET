@@ -11,14 +11,14 @@ Optimized for low allocation and high throughput, it is ideal for audit logging,
 
 ## Key Features
 
-- 🔍 **Deep Comparison**: Traversers deep nested object graphs, collections, and dictionaries.
+- 🔍 **Deep Comparison**: Traverses nested object graphs, collections, dictionaries, and `System.Text.Json` documents.
 - 🏷️ **Custom Display Names**: Customize property paths using `[DiffDisplayName("Custom Name")]`.
 - 🔑 **Key-Based Collections**: Align elements in collections automatically by key property using `[DiffKey]`.
-- ⚡ **High Performance**: Compiles and caches reflection getters and type metadata to minimize runtime overhead.
+- ⚡ **High Performance**: Caches typed member accessors and type metadata, and compares simple values without boxing them.
 - 🔀 **Order-Insensitive Matching**: Match collection elements structurally or by key, disregarding their index position.
-- 📝 **Multiple Exporters**: Generate output in **JSON**, **XML**, **Markdown**, **HTML**, **CSV**, **Plain Text**, and **Console Colorized** formats.
-- 🛡️ **Lightweight & Dependency-Minimal**: Core library multi-targets **.NET Standard 2.0** and **.NET 10.0** (zero external dependencies on .NET 10).
-- 🔄 **Circular Reference Detection**: Built-in protection against infinite recursion.
+- 📝 **Multiple Exporters**: Generate output in **JSON**, **XML**, **Markdown**, **HTML**, **CSV**, **Plain Text**, and **Console** (optionally colored) formats.
+- 🛡️ **Lightweight & Dependency-Minimal**: Core library multi-targets **.NET Standard 2.0**, **.NET 10.0**, and **.NET 11.0** (zero external dependencies on .NET 10 and later).
+- 🔄 **Circular Reference Detection**: Handles cycles and shared references, and compares each pair of objects only once.
 
 ---
 
@@ -53,9 +53,11 @@ foreach (var diff in result.Differences)
     Console.WriteLine($"[{diff.DifferenceType}] {diff.PropertyPath}: '{diff.OldValue}' -> '{diff.NewValue}'");
 }
 // Output:
-// [Modified] Name: 'John Doe' -> 'Jane Doe'
 // [Modified] Age: '30' -> '31'
+// [Modified] Name: 'John Doe' -> 'Jane Doe'
 ```
+
+Public properties and public fields are compared, in alphabetical order unless `[DiffOrder]` says otherwise.
 
 ---
 
@@ -96,6 +98,8 @@ var diff = result.Differences[0];
 Console.WriteLine($"{diff.PropertyPath}: {diff.OldValue} -> {diff.NewValue}"); 
 // Output: ["PROD-A"].Quantity: 5 -> 8
 ```
+
+Added and removed items are reported under their key as well, such as `["PROD-C"]`. Only items without a key are reported under their index.
 
 ### 2. Custom Property Names (`[DiffDisplayName]`)
 
@@ -147,7 +151,7 @@ var differ = ObjectDiffer.Create()
     .IgnoreProperty("LastModifiedDate")
     .Build();
 
-// 3. By strong-typed lambda expression
+// 3. By strong-typed lambda expression (only affects Account and types derived from it)
 var differ = ObjectDiffer.Create()
     .IgnoreProperty<Account>(x => x.InternalToken)
     .Build();
@@ -174,6 +178,46 @@ Console.WriteLine(result.IsEqual); // True
 ```
 *Note: If complex objects do not have a `[DiffKey]`, the engine will fall back to deep structural verification to match them.*
 
+Sets, such as `HashSet<T>`, are always compared without regard to order.
+
+### 6. Custom Comparers
+
+Replace the built-in comparison for a type by implementing `IValueComparer<T>`:
+
+```csharp
+using SmartObjectDiffKit.Comparers;
+
+public class ToleranceComparer : IValueComparer<double>
+{
+    public bool AreEqual(double x, double y) => Math.Abs(x - y) < 0.001;
+}
+
+var differ = ObjectDiffer.Create()
+    .UseComparer<double>(new ToleranceComparer())
+    .Build();
+```
+
+### 7. Other Options
+
+| Option | Effect |
+|---|---|
+| `TrimStrings()`, `NormalizeWhitespace()`, `NormalizeLineEndings()` | Normalize strings before comparing them |
+| `CaseInsensitive()` | Ignore case in string values and `[DiffKey]` values |
+| `UseCulture(culture)` | Compare strings by the rules of a culture |
+| `IgnoreNullValues()` | Ignore a property that is `null` on either side |
+| `IgnoreDefaultValues()` | Ignore a property that has its type's default value on either side |
+| `IgnoreReadOnlyProperties()` | Ignore properties without a setter |
+| `MaxDepth(n)` | Do not compare values nested more than `n` levels deep (default 32) |
+| `MaxDifferences(n)` | Stop after `n` differences (default unlimited) |
+| `WithDefaultSeverity(severity)` | Set the severity given to differences (type changes are always `High`) |
+
+When `MaxDepth` or `MaxDifferences` cuts a comparison short, `result.IsTruncated` is `true`. Check it before relying on `result.IsEqual`.
+
+### 8. What Is Not Compared
+
+- Private members, and the extra properties of a type that is itself a collection. Such types are compared by their elements.
+- Objects of different runtime types. They are reported as one `TypeChanged` difference.
+
 ---
 
 ## Exporting Reports
@@ -189,8 +233,10 @@ string markdown = result.ToMarkdown();           // Beautiful Markdown table rep
 string html     = result.ToHtml();               // Styled responsive HTML report
 string csv      = result.ToCsv();                // Comma-separated values
 string text     = result.ToPlainText();          // Clean tabular raw text
-string console  = result.ToConsole();            // ANSI-friendly colorized console lines
+string console  = result.ToConsole(useColors: true); // Console lines, colored with ANSI escape sequences
 ```
+
+Values are formatted the same way whatever the current culture is, and dates keep their full precision. Each exporter also escapes values so that they cannot alter the report: markup in HTML and Markdown, control characters in text output, and spreadsheet formulas in CSV. A program that needs the unmodified CSV values can use `new CsvDiffExporter(escapeFormulas: false)` from `SmartObjectDiffKit.Exporters`.
 
 ### Example Markdown Output
 
@@ -215,15 +261,17 @@ string console  = result.ToConsole();            // ANSI-friendly colorized cons
 
 The library is completely thread-safe and optimized for production environments:
 - **Immutable Configuration**: `ObjectDiffer` instances are immutable once constructed. You can register them as Singletons in dependency injection containers.
-- **Compiled Delegates**: Caches compiled lambda getters inside `ConcurrentDictionary` to achieve near-native execution speed when reading property values dynamically.
+- **Cached Metadata**: Inspects each type once and reads its members through typed delegates instead of reflection.
 - **Isolated Contexts**: Each comparison call spawns a private state container (`ComparisonContext`) ensuring thread isolation.
 
 ---
 
 ## Target Frameworks
 
-- **SmartObjectDiffKit** (Core Library): `.NET Standard 2.0` & `.NET 10.0` (Runs on .NET Core, .NET 5/6/7/8/9/10, and .NET Framework 4.6.2+).
-- **Benchmarks, Samples, and Tests**: `.NET 10.0`.
+- **SmartObjectDiffKit** (Core Library): `.NET Standard 2.0`, `.NET 10.0` & `.NET 11.0` (Runs on .NET Core, .NET 5 and later, and .NET Framework 4.6.2+).
+- **Tests**: `.NET 10.0`, `.NET 11.0`, and `.NET Framework 4.8` (Windows only).
+
+Building the repository requires the .NET 11 SDK.
 
 ---
 

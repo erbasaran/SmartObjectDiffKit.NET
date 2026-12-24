@@ -1,63 +1,244 @@
-using SmartObjectDiffKit.Configuration;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace SmartObjectDiffKit;
 
+/// <summary>
+/// Holds the mutable state of a single comparison.
+/// </summary>
 internal sealed class ComparisonContext
 {
-    private readonly HashSet<object> _visitedReferences;
-    private readonly List<Difference> _differences;
-    private readonly DiffOptions _options;
-    private int _maxDepthReached;
-    private int _visitedObjects;
-    private int _comparedProperties;
-    private int _comparedCollections;
+    private readonly int _maxDepth;
+    private readonly int _maxDifferences;
+    private List<Difference>? _differences;
+    private Dictionary<ObjectPair, PairState>? _pairs;
+    private List<ObjectPair>? _pairsEqualInTrial;
+    private int _trialDepth;
 
-    public ComparisonContext(DiffOptions options)
+    public ComparisonContext(int maxDepth, int maxDifferences)
     {
-        _options = options;
-        _visitedReferences = new HashSet<object>(new ObjectReferenceEqualityComparer());
-        _differences = new List<Difference>();
+        _maxDepth = maxDepth;
+        _maxDifferences = maxDifferences;
     }
 
-    public IReadOnlyList<Difference> Differences => _differences;
-    public int VisitedObjects => _visitedObjects;
-    public int ComparedProperties => _comparedProperties;
-    public int ComparedCollections => _comparedCollections;
-    public int MaxDepthReached => _maxDepthReached;
+    /// <summary>Gets the path of the value being compared.</summary>
+    public StringBuilder Path { get; } = new(64);
+
+    public IReadOnlyList<Difference> Differences => _differences ?? (IReadOnlyList<Difference>)[];
+    public int VisitedObjects { get; private set; }
+    public int ComparedProperties { get; private set; }
+    public int ComparedCollections { get; private set; }
+    public int MaxDepthReached { get; private set; }
+    public bool IsDepthLimitReached { get; private set; }
+    public bool IsDifferenceLimitReached => DifferenceCount >= _maxDifferences;
+
+    /// <summary>
+    /// Gets a value indicating whether the outcome is settled and the remaining values can be skipped.
+    /// </summary>
+    public bool IsStopped { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether two values are only being tested for equality, without reporting differences.
+    /// </summary>
+    public bool IsTrial => _trialDepth > 0;
+
+    private int DifferenceCount => _differences?.Count ?? 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void AddDifference(Difference difference) => _differences.Add(difference);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void TrackDepth(int depth)
+    public void CountVisited(int depth, int count = 1)
     {
-        if (depth > _maxDepthReached)
-            _maxDepthReached = depth;
+        VisitedObjects += count;
+        if (depth > MaxDepthReached)
+            MaxDepthReached = depth;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void IncrementVisited() => _visitedObjects++;
+    public void CountProperty() => ComparedProperties++;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void IncrementProperties() => _comparedProperties++;
+    public void CountCollection() => ComparedCollections++;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void IncrementCollections() => _comparedCollections++;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsVisited(object obj) => _visitedReferences.Contains(obj);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void MarkVisited(object obj)
+    /// <summary>
+    /// Checks the depth limit, recording that part of the graph was skipped when the depth exceeds it.
+    /// </summary>
+    public bool CanDescendTo(int depth)
     {
-        if (obj is not null && !obj.GetType().IsValueType)
-            _visitedReferences.Add(obj);
-    }
-}
+        if (depth <= _maxDepth)
+            return true;
 
-internal sealed class ObjectReferenceEqualityComparer : IEqualityComparer<object>
-{
-    public new bool Equals(object? x, object? y) => ReferenceEquals(x, y);
-    public int GetHashCode(object obj) => RuntimeHelpers.GetHashCode(obj);
+        IsDepthLimitReached = true;
+        return false;
+    }
+
+    public void AddDifference(object? oldValue, object? newValue, DifferenceType type, DifferenceSeverity severity, int depth)
+    {
+        if (IsTrial)
+        {
+            IsStopped = true;
+            return;
+        }
+
+        var path = Path.Length > 0 ? Path.ToString() : "(root)";
+        AddDifference(new Difference(path, oldValue, newValue, oldValue?.GetType(), newValue?.GetType(), type, severity, depth));
+    }
+
+    /// <summary>
+    /// Starts comparing a pair of objects. Returns false when the pair needs no further work, either because it is
+    /// already being compared (a cycle) or because its earlier result has been reused.
+    /// </summary>
+    public bool TryEnterPair(object expected, object actual, int depth)
+    {
+        _pairs ??= [];
+        var pair = new ObjectPair(expected, actual);
+
+        if (_pairs.TryGetValue(pair, out var state) && TryReuse(state, depth))
+            return false;
+
+        _pairs[pair] = new PairState(PairStatus.InProgress, depth, DifferenceCount, 0, Path.Length);
+        return true;
+    }
+
+    public void ExitPair(object expected, object actual)
+    {
+        var pair = new ObjectPair(expected, actual);
+        var state = _pairs![pair];
+        var differenceCount = DifferenceCount - state.FirstDifference;
+        var isDifferent = IsTrial ? IsStopped : differenceCount > 0;
+
+        _pairs[pair] = state with
+        {
+            Status = isDifferent ? PairStatus.Different : PairStatus.Equal,
+            DifferenceCount = differenceCount
+        };
+
+        if (IsTrial && !isDifferent)
+            (_pairsEqualInTrial ??= []).Add(pair);
+    }
+
+    public Trial BeginTrial()
+    {
+        _trialDepth++;
+        return new Trial(
+            _pairsEqualInTrial?.Count ?? 0, Path.Length, VisitedObjects, ComparedProperties, ComparedCollections, MaxDepthReached);
+    }
+
+    /// <summary>
+    /// Ends a trial and returns whether the values were equal.
+    /// </summary>
+    public bool EndTrial(Trial trial)
+    {
+        var isEqual = !IsStopped;
+        IsStopped = false;
+        Path.Length = trial.PathLength;
+
+        if (!isEqual)
+        {
+            // Pairs found equal during a failed trial may have relied on the values under trial being equal.
+            if (_pairsEqualInTrial is not null)
+            {
+                for (var i = trial.EqualPairCount; i < _pairsEqualInTrial.Count; i++)
+                    _pairs!.Remove(_pairsEqualInTrial[i]);
+
+                _pairsEqualInTrial.RemoveRange(trial.EqualPairCount, _pairsEqualInTrial.Count - trial.EqualPairCount);
+            }
+
+            VisitedObjects = trial.VisitedObjects;
+            ComparedProperties = trial.ComparedProperties;
+            ComparedCollections = trial.ComparedCollections;
+            MaxDepthReached = trial.MaxDepthReached;
+        }
+
+        if (--_trialDepth == 0)
+            _pairsEqualInTrial?.Clear();
+
+        return isEqual;
+    }
+
+    private void AddDifference(Difference difference)
+    {
+        (_differences ??= []).Add(difference);
+        IsStopped = IsDifferenceLimitReached;
+    }
+
+    private bool TryReuse(PairState state, int depth)
+    {
+        if (state.Status == PairStatus.InProgress)
+            return true;
+
+        // Closer to the root, more of the graph is within the depth limit than when the result was recorded.
+        if (depth < state.Depth && IsDepthLimitReached)
+            return false;
+
+        if (state.Status == PairStatus.Equal)
+            return true;
+
+        if (IsTrial)
+        {
+            // The recorded difference may lie beyond the depth limit when seen from here.
+            if (depth > state.Depth)
+                return false;
+
+            IsStopped = true;
+            return true;
+        }
+
+        // A trial only establishes that the pair differs, not where.
+        if (state.DifferenceCount == 0)
+            return false;
+
+        RepeatDifferences(state, depth);
+        return true;
+    }
+
+    /// <summary>
+    /// Reports the differences of a pair again under the current path. Copying them, rather than comparing the
+    /// pair again, keeps the work proportional to the size of the report in heavily shared graphs.
+    /// </summary>
+    private void RepeatDifferences(PairState state, int depth)
+    {
+        var path = Path.ToString();
+        var end = state.FirstDifference + state.DifferenceCount;
+
+        for (var i = state.FirstDifference; i < end && !IsStopped; i++)
+        {
+            var original = _differences![i];
+            var newDepth = original.Depth - state.Depth + depth;
+            if (!CanDescendTo(newDepth))
+                continue;
+
+            AddDifference(new Difference(
+                path + original.PropertyPath.Substring(state.PathLength),
+                original.OldValue,
+                original.NewValue,
+                original.OldType,
+                original.NewType,
+                original.DifferenceType,
+                original.Severity,
+                newDepth));
+        }
+    }
+
+    internal readonly record struct Trial(
+        int EqualPairCount, int PathLength, int VisitedObjects, int ComparedProperties, int ComparedCollections, int MaxDepthReached);
+
+    private enum PairStatus : byte
+    {
+        InProgress,
+        Equal,
+        Different
+    }
+
+    private readonly record struct PairState(PairStatus Status, int Depth, int FirstDifference, int DifferenceCount, int PathLength);
+
+    private readonly struct ObjectPair(object expected, object actual) : IEquatable<ObjectPair>
+    {
+        private readonly object _expected = expected;
+        private readonly object _actual = actual;
+
+        public bool Equals(ObjectPair other) =>
+            ReferenceEquals(_expected, other._expected) && ReferenceEquals(_actual, other._actual);
+
+        public override bool Equals(object? obj) => obj is ObjectPair other && Equals(other);
+
+        public override int GetHashCode() =>
+            unchecked((RuntimeHelpers.GetHashCode(_expected) * 397) ^ RuntimeHelpers.GetHashCode(_actual));
+    }
 }

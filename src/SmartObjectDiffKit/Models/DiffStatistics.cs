@@ -23,7 +23,7 @@ public sealed class DiffStatistics
     }
 
     /// <summary>
-    /// Gets the total number of objects visited during comparison.
+    /// Gets the total number of values visited during comparison, counting objects, collections and simple values alike.
     /// </summary>
     public int VisitedObjects { get; }
 
@@ -43,7 +43,7 @@ public sealed class DiffStatistics
     public int MaximumDepthReached { get; }
 
     /// <summary>
-    /// Gets the estimated memory allocations in bytes.
+    /// Gets the memory allocated by the comparison in bytes, or 0 in the .NET Standard build, where it is not measured.
     /// </summary>
     public long EstimatedAllocations { get; }
 }

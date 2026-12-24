@@ -1,481 +1,296 @@
 using SmartObjectDiffKit.Configuration;
 using SmartObjectDiffKit.Infrastructure;
-using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace SmartObjectDiffKit;
 
-public sealed class ObjectDiffer
+/// <summary>
+/// Compares two object graphs and reports their differences.
+/// Instances are immutable and can be shared between threads.
+/// </summary>
+public sealed partial class ObjectDiffer
 {
     private readonly DiffOptions _options;
+    private readonly StringComparer _stringComparer;
+    private readonly bool _normalizeStrings;
+    private readonly bool _ignoreNullOrDefault;
+    private readonly bool _hasCustomComparers;
+    private readonly ConcurrentDictionary<Type, MemberMetadata[]>? _filteredMembers;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ObjectDiffer"/> class with the default configuration.
+    /// </summary>
     public ObjectDiffer() : this(new DiffOptions())
     {
     }
 
+    /// <param name="options">The options, which must not change afterwards.</param>
     internal ObjectDiffer(DiffOptions options)
     {
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _options = options;
+        _stringComparer = options.CreateStringComparer();
+        _normalizeStrings = options.TrimStrings || options.NormalizeWhitespace || options.NormalizeLineEndings;
+        _ignoreNullOrDefault = options.IgnoreNullValues || options.IgnoreDefaultValues;
+        _hasCustomComparers = options.CustomComparers.Count > 0;
+
+        if (options.HasIgnoreRules || options.IgnoreReadOnlyProperties)
+            _filteredMembers = new ConcurrentDictionary<Type, MemberMetadata[]>(concurrencyLevel: 1, capacity: 7);
     }
 
-    public static DiffBuilder Create() => new DiffBuilder();
+    /// <summary>
+    /// Starts configuring a comparison.
+    /// </summary>
+    /// <returns>A new builder.</returns>
+    public static DiffBuilder Create() => new();
 
+    /// <summary>
+    /// Compares two object graphs.
+    /// </summary>
+    /// <param name="expected">The expected, or old, object.</param>
+    /// <param name="actual">The actual, or new, object.</param>
+    /// <returns>The differences that were found.</returns>
+    /// <exception cref="InsufficientExecutionStackException">
+    /// The graph is nested too deeply for the current thread, which requires a very large <see cref="DiffBuilder.MaxDepth"/>.
+    /// </exception>
     public DiffResult Compare(object? expected, object? actual)
     {
-        var sw = Stopwatch.StartNew();
-        var context = new ComparisonContext(_options);
-        var pathBuilder = new StringBuilder(256);
+        var start = Stopwatch.GetTimestamp();
+#if NET
+        var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+#endif
+        var context = new ComparisonContext(_options.MaxDepth, _options.MaxDifferences);
 
-        CompareValues(expected, actual, pathBuilder, 0, context);
+        CompareValues(expected, actual, 0, context);
 
-        sw.Stop();
+#if NET
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+#else
+        const long allocated = 0;
+#endif
+        var elapsed = TimeSpan.FromTicks(
+            (long)((Stopwatch.GetTimestamp() - start) * ((double)TimeSpan.TicksPerSecond / Stopwatch.Frequency)));
 
-        var stats = new DiffStatistics(
+        var statistics = new DiffStatistics(
             context.VisitedObjects,
             context.ComparedProperties,
             context.ComparedCollections,
             context.MaxDepthReached,
-            0);
+            allocated);
 
         return new DiffResult(
             context.Differences,
-            sw.Elapsed,
+            elapsed,
             context.VisitedObjects,
             context.ComparedProperties,
             context.MaxDepthReached,
-            stats);
+            statistics,
+            context.IsDepthLimitReached || context.IsDifferenceLimitReached);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void CompareValues(object? expected, object? actual, StringBuilder path, int depth, ComparisonContext context)
+    private void CompareValues(object? expected, object? actual, int depth, ComparisonContext context)
     {
-        if (depth > _options.MaxDepth)
-            return;
-
-        context.TrackDepth(depth);
-        context.IncrementVisited();
-
         if (ReferenceEquals(expected, actual))
+        {
+            if (depth <= _options.MaxDepth)
+                context.CountVisited(depth);
+            return;
+        }
+
+        if (!context.CanDescendTo(depth))
             return;
 
-        if (expected is null && actual is null)
-            return;
+        context.CountVisited(depth);
 
         if (expected is null || actual is null)
         {
-            AddDifference(context, path, expected, actual, expected?.GetType(), actual?.GetType(), DifferenceType.NullChanged, _options.DefaultSeverity, depth);
+            AddDifference(context, expected, actual, DifferenceType.NullChanged, depth);
             return;
         }
 
-        var expectedType = expected.GetType();
-        var actualType = actual.GetType();
+        var type = expected.GetType();
+        var metadata = TypeMetadata.Get(type);
 
-        if (expectedType != actualType)
+        if (type != actual.GetType())
         {
-            AddDifference(context, path, expected, actual, expectedType, actualType, DifferenceType.TypeChanged, DifferenceSeverity.High, depth);
+            // Equal JSON values can be backed by different node types.
+            if (metadata.Kind == TypeKind.Json && TypeMetadata.Get(actual.GetType()).Kind == TypeKind.Json)
+                CompareJson(ToJsonElement(expected), ToJsonElement(actual), depth, context);
+            else
+                context.AddDifference(expected, actual, DifferenceType.TypeChanged, DifferenceSeverity.High, depth);
             return;
         }
 
-        if (_options.CustomComparers.TryGetValue(expectedType, out var customComparer))
+        if (_hasCustomComparers && _options.CustomComparers.TryGetValue(type, out var customComparer))
         {
             if (!customComparer.AreEqual(expected, actual))
-            {
-                AddDifference(context, path, expected, actual, expectedType, actualType, DifferenceType.Modified, _options.DefaultSeverity, depth);
-            }
+                AddDifference(context, expected, actual, DifferenceType.Modified, depth);
             return;
         }
 
-        if (ReflectionCache.IsSimpleType(expectedType))
+        if (metadata.Kind == TypeKind.Simple)
         {
-            CompareSimpleValues(expected, actual, expectedType, path, depth, context);
+            if (!AreSimpleValuesEqual(expected, actual))
+                AddDifference(context, expected, actual, DifferenceType.Modified, depth);
             return;
         }
 
-        if (ReflectionCache.IsDictionaryType(expectedType))
+        // Fails with an exception that can be caught, where a stack overflow would end the process.
+        RuntimeHelpers.EnsureSufficientExecutionStack();
+
+        if (metadata.IsTracked)
         {
-            CompareDictionaries(expected, actual, path, depth, context);
-            return;
-        }
+            if (!context.TryEnterPair(expected, actual, depth))
+                return;
 
-        if (ReflectionCache.IsCollectionType(expectedType))
-        {
-            CompareCollections(expected, actual, path, depth, context);
-            return;
-        }
-
-        CompareComplexObjects(expected, actual, expectedType, path, depth, context);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void CompareSimpleValues(object expected, object actual, Type type, StringBuilder path, int depth, ComparisonContext context)
-    {
-        context.IncrementProperties();
-
-        if (type == typeof(string))
-        {
-            var expectedStr = (string)expected;
-            var actualStr = (string)actual;
-
-            if (_options.TrimStrings || _options.NormalizeWhitespace || _options.NormalizeLineEndings)
-            {
-                expectedStr = _options.NormalizeString(expectedStr) ?? string.Empty;
-                actualStr = _options.NormalizeString(actualStr) ?? string.Empty;
-            }
-
-            var cmp = _options.CaseInsensitiveStrings ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
-            if (!string.Equals(expectedStr, actualStr, cmp))
-            {
-                AddDifference(context, path, expected, actual, type, type, DifferenceType.Modified, _options.DefaultSeverity, depth);
-            }
-            return;
-        }
-
-        if (!expected.Equals(actual))
-        {
-            AddDifference(context, path, expected, actual, type, type, DifferenceType.Modified, _options.DefaultSeverity, depth);
-        }
-    }
-
-    private void CompareComplexObjects(object expected, object actual, Type type, StringBuilder path, int depth, ComparisonContext context)
-    {
-        if (context.IsVisited(expected) || context.IsVisited(actual))
-            return;
-
-        context.MarkVisited(expected);
-        context.MarkVisited(actual);
-
-        var properties = ReflectionCache.GetProperties(type);
-        var pathLength = path.Length;
-
-        foreach (var prop in properties)
-        {
-            if (_options.ShouldIgnoreProperty(prop.Name, type))
-                continue;
-
-            if (_options.IgnoreReadOnlyProperties && !prop.PropertyInfo.CanWrite)
-                continue;
-
-            var getter = ReflectionCache.GetGetter(type, prop.Name);
-            if (getter is null)
-                continue;
-
-            var valE = getter(expected);
-            var valA = getter(actual);
-
-            if (_options.IgnoreNullValues && valE is null && valA is null)
-                continue;
-
-            if (_options.IgnoreDefaultValues)
-            {
-                var defaultVal = DefaultValueCache.GetDefaultValue(prop.PropertyType);
-                if (Equals(valE, defaultVal) && Equals(valA, defaultVal))
-                    continue;
-            }
-
-            if (pathLength > 0)
-            {
-                path.Append('.');
-            }
-            path.Append(prop.DisplayName);
-
-            context.IncrementProperties();
-            CompareValues(valE, valA, path, depth + 1, context);
-
-            path.Length = pathLength;
-        }
-    }
-
-    private void CompareCollections(object expected, object actual, StringBuilder path, int depth, ComparisonContext context)
-    {
-        context.IncrementCollections();
-
-        var expectedList = new List<object?>();
-        var actualList = new List<object?>();
-
-        foreach (var item in (IEnumerable)expected)
-            expectedList.Add(item);
-
-        foreach (var item in (IEnumerable)actual)
-            actualList.Add(item);
-
-        var expectedType = expected.GetType();
-        var elementType = ReflectionCache.GetCollectionElementType(expectedType);
-        PropertyMetadata? keyProperty = null;
-        if (elementType != null)
-        {
-            keyProperty = ReflectionCache.GetKeyProperty(elementType);
-        }
-
-        if (keyProperty != null)
-        {
-            CompareCollectionsKeyed(expectedList, actualList, keyProperty, path, depth, context);
-        }
-        else if (_options.IgnoreCollectionOrder)
-        {
-            CompareCollectionsUnordered(expectedList, actualList, path, depth, context);
+            CompareContents(expected, actual, metadata, depth, context);
+            context.ExitPair(expected, actual);
         }
         else
         {
-            CompareCollectionsOrdered(expectedList, actualList, path, depth, context);
+            CompareContents(expected, actual, metadata, depth, context);
         }
     }
 
-    private void CompareCollectionsOrdered(List<object?> expected, List<object?> actual, StringBuilder path, int depth, ComparisonContext context)
+    private void CompareContents(object expected, object actual, TypeMetadata metadata, int depth, ComparisonContext context)
     {
-        var maxCount = Math.Max(expected.Count, actual.Count);
-        var pathLength = path.Length;
-
-        for (var i = 0; i < maxCount; i++)
+        switch (metadata.Kind)
         {
-            path.Length = pathLength;
-            path.Append('[').Append(i).Append(']');
+            case TypeKind.Json:
+                CompareJson(ToJsonElement(expected), ToJsonElement(actual), depth, context);
+                break;
 
-            if (i >= expected.Count)
-            {
-                AddDifference(context, path, null, actual[i], null, actual[i]?.GetType(), DifferenceType.Added, _options.DefaultSeverity, depth + 1);
-            }
-            else if (i >= actual.Count)
-            {
-                AddDifference(context, path, expected[i], null, expected[i]?.GetType(), null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
-            }
-            else
-            {
-                CompareValues(expected[i], actual[i], path, depth + 1, context);
-            }
+            case TypeKind.Dictionary:
+                CompareDictionaries(expected, actual, metadata, depth, context);
+                break;
+
+            case TypeKind.Collection:
+                CompareCollections(expected, actual, metadata, depth, context);
+                break;
+
+            default:
+                CompareMembers(expected, actual, metadata, depth, context);
+                break;
         }
-
-        path.Length = pathLength;
     }
 
-    private void CompareCollectionsUnordered(List<object?> expected, List<object?> actual, StringBuilder path, int depth, ComparisonContext context)
+    private void CompareMembers(object expected, object actual, TypeMetadata metadata, int depth, ComparisonContext context)
     {
-        var matchedActual = new bool[actual.Count];
-        var pathLength = path.Length;
-
-        for (var i = 0; i < expected.Count; i++)
+        if (metadata.IsOpaque)
         {
-            var found = false;
-            for (var j = 0; j < actual.Count; j++)
-            {
-                if (matchedActual[j]) continue;
-
-                if (AreValuesEqual(expected[i], actual[j]))
-                {
-                    matchedActual[j] = true;
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found)
-            {
-                path.Length = pathLength;
-                path.Append('[').Append(i).Append(']');
-                AddDifference(context, path, expected[i], null, expected[i]?.GetType(), null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
-            }
-        }
-
-        for (var j = 0; j < actual.Count; j++)
-        {
-            if (!matchedActual[j])
-            {
-                path.Length = pathLength;
-                path.Append('[').Append(j).Append(']');
-                AddDifference(context, path, null, actual[j], null, actual[j]?.GetType(), DifferenceType.Added, _options.DefaultSeverity, depth + 1);
-            }
-        }
-
-        path.Length = pathLength;
-    }
-
-    private void CompareCollectionsKeyed(List<object?> expected, List<object?> actual, PropertyMetadata keyProperty, StringBuilder path, int depth, ComparisonContext context)
-    {
-        var elementType = keyProperty.PropertyInfo.DeclaringType;
-        if (elementType == null)
-        {
-            CompareCollectionsOrdered(expected, actual, path, depth, context);
+            if (!expected.Equals(actual))
+                AddDifference(context, expected, actual, DifferenceType.Modified, depth);
             return;
         }
 
-        var getter = ReflectionCache.GetGetter(elementType, keyProperty.Name);
-        if (getter == null)
-        {
-            CompareCollectionsOrdered(expected, actual, path, depth, context);
+        var members = GetMembers(metadata);
+        var memberDepth = depth + 1;
+        if (members.Length == 0 || !context.CanDescendTo(memberDepth))
             return;
-        }
 
-        var actualByKey = new Dictionary<object, (object? Item, int Index)>();
-        for (var i = 0; i < actual.Count; i++)
+        // Custom comparers and ignored values need the boxed value, so only the common case takes the fast path.
+        var canCompareDirectly = !_hasCustomComparers && !_ignoreNullOrDefault;
+        var pathLength = context.Path.Length;
+
+        foreach (var member in members)
         {
-            var item = actual[i];
-            if (item != null)
+            object? expectedValue, actualValue;
+            bool areEqual;
+
+            if (canCompareDirectly && member.IsSimpleValueType)
             {
-                var keyVal = getter(item);
-                if (keyVal != null)
-                {
-                    actualByKey[keyVal] = (item, i);
-                }
+                areEqual = member.ValuesEqual(expected, actual, out expectedValue, out actualValue);
             }
-        }
-
-        var matchedActualIndices = new HashSet<int>();
-        var pathLength = path.Length;
-
-        for (var i = 0; i < expected.Count; i++)
-        {
-            path.Length = pathLength;
-            var expectedItem = expected[i];
-            if (expectedItem == null)
+            else
             {
-                path.Append('[').Append(i).Append(']');
-                AddDifference(context, path, null, null, null, null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
+                expectedValue = member.GetValue(expected);
+                actualValue = member.GetValue(actual);
+
+                if (_ignoreNullOrDefault && (IsIgnoredValue(member, expectedValue) || IsIgnoredValue(member, actualValue)))
+                    continue;
+
+                areEqual = ReferenceEquals(expectedValue, actualValue)
+                    || (canCompareDirectly && expectedValue is string x && actualValue is string y && AreStringsEqual(x, y));
+            }
+
+            context.CountProperty();
+
+            if (areEqual)
+            {
+                context.CountVisited(memberDepth);
                 continue;
             }
 
-            var keyVal = getter(expectedItem);
-            if (keyVal == null)
-            {
-                path.Append('[').Append(i).Append(']');
-                AddDifference(context, path, expectedItem, null, expectedItem.GetType(), null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
-                continue;
-            }
+            AppendMember(context.Path, member.DisplayName);
+            CompareValues(expectedValue, actualValue, memberDepth, context);
+            context.Path.Length = pathLength;
 
-            if (actualByKey.TryGetValue(keyVal, out var actualMatch))
-            {
-                matchedActualIndices.Add(actualMatch.Index);
-                if (keyVal is string s)
-                    path.Append("[\"").Append(s).Append("\"]");
-                else
-                    path.Append('[').Append(keyVal).Append(']');
-
-                CompareValues(expectedItem, actualMatch.Item, path, depth + 1, context);
-            }
-            else
-            {
-                path.Append('[').Append(i).Append(']');
-                AddDifference(context, path, expectedItem, null, expectedItem.GetType(), null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
-            }
+            if (context.IsStopped)
+                return;
         }
-
-        for (var j = 0; j < actual.Count; j++)
-        {
-            if (!matchedActualIndices.Contains(j))
-            {
-                var actualItem = actual[j];
-                path.Length = pathLength;
-                if (actualItem != null)
-                {
-                    var keyVal = getter(actualItem);
-                    if (keyVal != null)
-                    {
-                        if (keyVal is string s)
-                            path.Append("[\"").Append(s).Append("\"]");
-                        else
-                            path.Append('[').Append(keyVal).Append(']');
-                    }
-                    else
-                    {
-                        path.Append('[').Append(j).Append(']');
-                    }
-                }
-                else
-                {
-                    path.Append('[').Append(j).Append(']');
-                }
-                AddDifference(context, path, null, actualItem, null, actualItem?.GetType(), DifferenceType.Added, _options.DefaultSeverity, depth + 1);
-            }
-        }
-
-        path.Length = pathLength;
     }
 
-    private void CompareDictionaries(object expected, object actual, StringBuilder path, int depth, ComparisonContext context)
+    private MemberMetadata[] GetMembers(TypeMetadata metadata)
     {
-        context.IncrementCollections();
+        if (_filteredMembers is null)
+            return metadata.Members;
 
-        var expectedDict = (IDictionary)expected;
-        var actualDict = (IDictionary)actual;
-
-        var expectedKeys = new HashSet<object>();
-        foreach (var key in expectedDict.Keys)
-            expectedKeys.Add(key);
-
-        var actualKeys = new HashSet<object>();
-        foreach (var key in actualDict.Keys)
-            actualKeys.Add(key);
-
-        var pathLength = path.Length;
-
-        foreach (var key in expectedKeys)
-        {
-            path.Length = pathLength;
-            if (key is string s)
-                path.Append("[\"").Append(s).Append("\"]");
-            else
-                path.Append('[').Append(key).Append(']');
-
-            if (!actualKeys.Contains(key))
-            {
-                AddDifference(context, path, expectedDict[key], null, expectedDict[key]?.GetType(), null, DifferenceType.Removed, _options.DefaultSeverity, depth + 1);
-            }
-            else
-            {
-                CompareValues(expectedDict[key], actualDict[key], path, depth + 1, context);
-            }
-        }
-
-        foreach (var key in actualKeys)
-        {
-            if (!expectedKeys.Contains(key))
-            {
-                path.Length = pathLength;
-                if (key is string s)
-                    path.Append("[\"").Append(s).Append("\"]");
-                else
-                    path.Append('[').Append(key).Append(']');
-                AddDifference(context, path, null, actualDict[key], null, actualDict[key]?.GetType(), DifferenceType.Added, _options.DefaultSeverity, depth + 1);
-            }
-        }
-
-        path.Length = pathLength;
+        return _filteredMembers.TryGetValue(metadata.Type, out var members)
+            ? members
+            : _filteredMembers.GetOrAdd(metadata.Type, FilterMembers(metadata));
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool AreValuesEqual(object? a, object? b)
+    // Kept apart from GetMembers, which runs for every object and must not allocate a closure.
+    private MemberMetadata[] FilterMembers(TypeMetadata metadata) => Array.FindAll(
+        metadata.Members,
+        m => !(_options.IgnoreReadOnlyProperties && m.IsReadOnly) && !_options.ShouldIgnoreMember(m.Name, metadata.Type));
+
+    private bool IsIgnoredValue(MemberMetadata member, object? value) =>
+        (_options.IgnoreNullValues && value is null) || (_options.IgnoreDefaultValues && member.IsDefaultValue(value));
+
+    private bool AreSimpleValuesEqual(object expected, object actual) => expected switch
     {
-        if (ReferenceEquals(a, b)) return true;
-        if (a is null || b is null) return false;
+        string text => AreStringsEqual(text, (string)actual),
 
-        if (a is string sa && b is string sb)
-        {
-            if (_options.TrimStrings || _options.NormalizeWhitespace || _options.NormalizeLineEndings)
-            {
-                sa = _options.NormalizeString(sa) ?? string.Empty;
-                sb = _options.NormalizeString(sb) ?? string.Empty;
-            }
+        // Uri.Equals ignores parts of the address, such as the fragment.
+        Uri uri => uri.OriginalString == ((Uri)actual).OriginalString,
 
-            var cmp = _options.CaseInsensitiveStrings ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            return string.Equals(sa, sb, cmp);
-        }
+        _ => expected.Equals(actual)
+    };
 
-        var type = a.GetType();
-        if (ReflectionCache.IsSimpleType(type))
-            return a.Equals(b);
+    private bool AreStringsEqual(string expected, string actual)
+    {
+        if (string.Equals(expected, actual))
+            return true;
 
-        // Fallback for complex objects: do structural comparison
-        var tempContext = new ComparisonContext(_options);
-        var tempPath = new StringBuilder();
-        CompareValues(a, b, tempPath, 0, tempContext);
-        return tempContext.Differences.Count == 0;
+        return _normalizeStrings
+            ? _stringComparer.Equals(_options.NormalizeString(expected), _options.NormalizeString(actual))
+            : _stringComparer.Equals(expected, actual);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AddDifference(ComparisonContext context, StringBuilder path, object? oldValue, object? newValue, Type? oldType, Type? newType, DifferenceType differenceType, DifferenceSeverity severity, int depth)
+    private int GetStringHashCode(string value) =>
+        _stringComparer.GetHashCode(_normalizeStrings ? _options.NormalizeString(value) : value);
+
+    private void AddDifference(ComparisonContext context, object? expected, object? actual, DifferenceType type, int depth) =>
+        context.AddDifference(expected, actual, type, _options.DefaultSeverity, depth);
+
+    private static void AppendMember(StringBuilder path, string name)
     {
-        var pathString = path.Length > 0 ? path.ToString() : "(root)";
-        context.AddDifference(new Difference(pathString, oldValue, newValue, oldType, newType, differenceType, severity, depth));
+        if (path.Length > 0)
+            path.Append('.');
+        path.Append(name);
+    }
+
+    private static void AppendIndex(StringBuilder path, int index) => path.Append('[').Append(index).Append(']');
+
+    private static void AppendKey(StringBuilder path, object key)
+    {
+        if (key is string text)
+            path.Append("[\"").Append(text).Append("\"]");
+        else
+            path.Append('[').Append(ValueFormatter.Format(key)).Append(']');
     }
 }

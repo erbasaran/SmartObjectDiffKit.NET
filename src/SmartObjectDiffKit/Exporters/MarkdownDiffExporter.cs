@@ -1,3 +1,4 @@
+using SmartObjectDiffKit.Infrastructure;
 using System.Text;
 
 namespace SmartObjectDiffKit.Exporters;
@@ -14,14 +15,17 @@ public sealed class MarkdownDiffExporter : IDiffExporter
 
         var sb = new StringBuilder();
 
+        // Two trailing spaces are a line break. Without them the summary renders as a single line.
         sb.AppendLine("# Diff Report");
         sb.AppendLine();
-        sb.AppendLine($"**Status:** {(result.IsEqual ? "Equal" : "Different")}");
-        sb.AppendLine($"**Differences:** {result.DifferenceCount}");
-        sb.AppendLine($"**Elapsed Time:** {result.ElapsedTime.TotalMilliseconds:F2}ms");
-        sb.AppendLine($"**Objects Compared:** {result.ComparedObjectCount}");
-        sb.AppendLine($"**Properties Compared:** {result.ComparedPropertyCount}");
-        sb.AppendLine($"**Maximum Depth:** {result.MaximumDepth}");
+        sb.Append("**Status:** ").Append(result.IsEqual ? "Equal" : "Different").AppendLine("  ");
+        if (result.IsTruncated)
+            sb.AppendLine("**Truncated:** a depth or difference limit was reached  ");
+        sb.Append("**Differences:** ").Append(result.DifferenceCount).AppendLine("  ");
+        sb.Append("**Elapsed Time:** ").Append(ValueFormatter.FormatMilliseconds(result.ElapsedTime)).AppendLine("ms  ");
+        sb.Append("**Objects Compared:** ").Append(result.ComparedObjectCount).AppendLine("  ");
+        sb.Append("**Properties Compared:** ").Append(result.ComparedPropertyCount).AppendLine("  ");
+        sb.Append("**Maximum Depth:** ").Append(result.MaximumDepth).AppendLine();
         sb.AppendLine();
 
         if (result.Differences.Count > 0)
@@ -33,9 +37,13 @@ public sealed class MarkdownDiffExporter : IDiffExporter
 
             foreach (var diff in result.Differences)
             {
-                var oldVal = diff.OldValue?.ToString() ?? "(null)";
-                var newVal = diff.NewValue?.ToString() ?? "(null)";
-                sb.AppendLine($"| `{diff.PropertyPath}` | {diff.DifferenceType} | {EscapeMarkdown(oldVal)} | {EscapeMarkdown(newVal)} | {diff.Severity} |");
+                sb.Append("| ");
+                AppendCode(sb, diff.PropertyPath);
+                sb.Append(" | ").Append(diff.DifferenceType).Append(" | ");
+                AppendText(sb, ValueFormatter.FormatOrNullText(diff.OldValue));
+                sb.Append(" | ");
+                AppendText(sb, ValueFormatter.FormatOrNullText(diff.NewValue));
+                sb.Append(" | ").Append(diff.Severity).AppendLine(" |");
             }
 
             sb.AppendLine();
@@ -43,16 +51,53 @@ public sealed class MarkdownDiffExporter : IDiffExporter
 
         sb.AppendLine("## Statistics");
         sb.AppendLine();
-        sb.AppendLine($"- Visited Objects: {result.Statistics.VisitedObjects}");
-        sb.AppendLine($"- Compared Properties: {result.Statistics.ComparedProperties}");
-        sb.AppendLine($"- Compared Collections: {result.Statistics.ComparedCollections}");
-        sb.AppendLine($"- Maximum Depth Reached: {result.Statistics.MaximumDepthReached}");
+        sb.Append("- Visited Objects: ").Append(result.Statistics.VisitedObjects).AppendLine();
+        sb.Append("- Compared Properties: ").Append(result.Statistics.ComparedProperties).AppendLine();
+        sb.Append("- Compared Collections: ").Append(result.Statistics.ComparedCollections).AppendLine();
+        sb.Append("- Maximum Depth Reached: ").Append(result.Statistics.MaximumDepthReached).AppendLine();
 
         return sb.ToString();
     }
 
-    private static string EscapeMarkdown(string value)
+    /// <summary>
+    /// Appends text that renders literally, so that a value cannot add HTML, links or images to the report.
+    /// </summary>
+    private static void AppendText(StringBuilder sb, string value)
     {
-        return value.Replace("|", "\\|").Replace("\r", "").Replace("\n", " ");
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '\\' or '`' or '*' or '_' or '[' or ']' or '|' or '~':
+                    sb.Append('\\').Append(c);
+                    break;
+                case '<': sb.Append("&lt;"); break;
+                case '>': sb.Append("&gt;"); break;
+                case '&': sb.Append("&amp;"); break;
+                case '\n': sb.Append(' '); break;
+                case '\r': break;
+                default: sb.Append(c); break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Appends a code span. Backslashes do not escape a backtick there, so the delimiter has to be longer than
+    /// any run of backticks in the value.
+    /// </summary>
+    private static void AppendCode(StringBuilder sb, string value)
+    {
+        var longestRun = 0;
+        var run = 0;
+        foreach (var c in value)
+        {
+            run = c == '`' ? run + 1 : 0;
+            longestRun = Math.Max(longestRun, run);
+        }
+
+        var padding = longestRun > 0 ? " " : "";
+        sb.Append('`', longestRun + 1).Append(padding);
+        sb.Append(value.Replace("|", "\\|").Replace("\r", "").Replace('\n', ' '));
+        sb.Append(padding).Append('`', longestRun + 1);
     }
 }

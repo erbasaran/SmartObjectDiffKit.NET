@@ -1,3 +1,4 @@
+using SmartObjectDiffKit.Infrastructure;
 using System.Text;
 
 namespace SmartObjectDiffKit.Exporters;
@@ -15,12 +16,14 @@ public sealed class PlainTextDiffExporter : IDiffExporter
         var sb = new StringBuilder();
 
         sb.AppendLine("=== Diff Report ===");
-        sb.AppendLine($"Status: {(result.IsEqual ? "Equal" : "Different")}");
-        sb.AppendLine($"Differences: {result.DifferenceCount}");
-        sb.AppendLine($"Elapsed Time: {result.ElapsedTime.TotalMilliseconds:F2}ms");
-        sb.AppendLine($"Objects Compared: {result.ComparedObjectCount}");
-        sb.AppendLine($"Properties Compared: {result.ComparedPropertyCount}");
-        sb.AppendLine($"Maximum Depth: {result.MaximumDepth}");
+        sb.Append("Status: ").AppendLine(result.IsEqual ? "Equal" : "Different");
+        if (result.IsTruncated)
+            sb.AppendLine("Truncated: a depth or difference limit was reached");
+        sb.Append("Differences: ").Append(result.DifferenceCount).AppendLine();
+        sb.Append("Elapsed Time: ").Append(ValueFormatter.FormatMilliseconds(result.ElapsedTime)).AppendLine("ms");
+        sb.Append("Objects Compared: ").Append(result.ComparedObjectCount).AppendLine();
+        sb.Append("Properties Compared: ").Append(result.ComparedPropertyCount).AppendLine();
+        sb.Append("Maximum Depth: ").Append(result.MaximumDepth).AppendLine();
         sb.AppendLine();
 
         if (result.Differences.Count > 0)
@@ -28,20 +31,23 @@ public sealed class PlainTextDiffExporter : IDiffExporter
             sb.AppendLine("--- Differences ---");
             foreach (var diff in result.Differences)
             {
-                sb.AppendLine($"  [{diff.DifferenceType}] {diff.PropertyPath}");
-                sb.AppendLine($"    Old: {diff.OldValue ?? "(null)"}");
-                sb.AppendLine($"    New: {diff.NewValue ?? "(null)"}");
-                sb.AppendLine($"    Severity: {diff.Severity} | Depth: {diff.Depth}");
+                sb.Append("  [").Append(diff.DifferenceType).Append("] ").AppendLine(ValueFormatter.EscapeControlCharacters(diff.PropertyPath));
+                sb.Append("    Old: ").AppendLine(FormatValue(diff.OldValue));
+                sb.Append("    New: ").AppendLine(FormatValue(diff.NewValue));
+                sb.Append("    Severity: ").Append(diff.Severity).Append(" | Depth: ").Append(diff.Depth).AppendLine();
                 sb.AppendLine();
             }
         }
 
         sb.AppendLine("--- Statistics ---");
-        sb.AppendLine($"  Visited Objects: {result.Statistics.VisitedObjects}");
-        sb.AppendLine($"  Compared Properties: {result.Statistics.ComparedProperties}");
-        sb.AppendLine($"  Compared Collections: {result.Statistics.ComparedCollections}");
-        sb.AppendLine($"  Maximum Depth Reached: {result.Statistics.MaximumDepthReached}");
+        sb.Append("  Visited Objects: ").Append(result.Statistics.VisitedObjects).AppendLine();
+        sb.Append("  Compared Properties: ").Append(result.Statistics.ComparedProperties).AppendLine();
+        sb.Append("  Compared Collections: ").Append(result.Statistics.ComparedCollections).AppendLine();
+        sb.Append("  Maximum Depth Reached: ").Append(result.Statistics.MaximumDepthReached).AppendLine();
 
         return sb.ToString();
     }
+
+    private static string FormatValue(object? value) =>
+        ValueFormatter.EscapeControlCharacters(ValueFormatter.FormatOrNullText(value));
 }

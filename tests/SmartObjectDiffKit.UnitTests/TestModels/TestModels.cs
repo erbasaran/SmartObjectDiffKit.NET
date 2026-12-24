@@ -93,6 +93,18 @@ public class CircularB
     public CircularA? A { get; set; }
 }
 
+public class Node(string name)
+{
+    public string Name { get; set; } = name;
+    public List<Node> Children { get; } = [];
+}
+
+public class Shipment
+{
+    public Address? Billing { get; set; }
+    public Address? Delivery { get; set; }
+}
+
 public class Animal
 {
     public string Name { get; set; } = string.Empty;

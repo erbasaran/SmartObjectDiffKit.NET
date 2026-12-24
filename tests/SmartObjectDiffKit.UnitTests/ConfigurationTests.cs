@@ -1,4 +1,5 @@
 using AwesomeAssertions;
+using SmartObjectDiffKit.Comparers;
 using SmartObjectDiffKit.Configuration;
 using SmartObjectDiffKit.UnitTests.TestModels;
 
@@ -134,6 +135,22 @@ public class ConfigurationTests
 
         result.Differences.Should().AllSatisfy(d =>
             d.Severity.Should().Be(DifferenceSeverity.Critical));
+    }
+
+    [Fact]
+    public void CustomComparer_TypedAndNullable_IsUsedForMembersAndUnorderedItems()
+    {
+        var differ = ObjectDiffer.Create().UseComparer<int?>(new ParityComparer()).IgnoreCollectionOrder().Build();
+
+        differ.Compare(new { Value = (int?)1 }, new { Value = (int?)3 }).IsEqual.Should().BeTrue();
+        differ.Compare(new { Value = (int?)1 }, new { Value = (int?)2 }).IsEqual.Should().BeFalse();
+        differ.Compare(new List<int> { 1, 2 }, new List<int> { 4, 5 }).IsEqual.Should().BeTrue();
+        differ.Compare(new List<SimpleObject> { new() { Id = 1 } }, new List<SimpleObject> { new() { Id = 3 } }).IsEqual.Should().BeTrue();
+    }
+
+    private class ParityComparer : IValueComparer<int?>
+    {
+        public bool AreEqual(int? x, int? y) => x % 2 == y % 2;
     }
 
     private class AlwaysEqualComparer : ICustomComparer

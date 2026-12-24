@@ -64,6 +64,14 @@ public static class DiffResultExtensions
     }
 
     /// <summary>
+    /// Exports the diff result to console-formatted text, optionally colored with ANSI escape sequences.
+    /// </summary>
+    public static string ToConsole(this DiffResult result, bool useColors)
+    {
+        return new ConsoleDiffExporter(useColors).Export(result);
+    }
+
+    /// <summary>
     /// Exports the diff result using the specified exporter.
     /// </summary>
     public static string Export(this DiffResult result, IDiffExporter exporter)
@@ -77,6 +85,7 @@ public static class DiffResultExtensions
     /// </summary>
     public static IEnumerable<Difference> WithSeverity(this DiffResult result, DifferenceSeverity severity)
     {
+        if (result == null) throw new ArgumentNullException(nameof(result));
         return result.Differences.Where(d => d.Severity == severity);
     }
 
@@ -85,6 +94,7 @@ public static class DiffResultExtensions
     /// </summary>
     public static IEnumerable<Difference> WithType(this DiffResult result, DifferenceType type)
     {
+        if (result == null) throw new ArgumentNullException(nameof(result));
         return result.Differences.Where(d => d.DifferenceType == type);
     }
 
@@ -93,6 +103,8 @@ public static class DiffResultExtensions
     /// </summary>
     public static IEnumerable<Difference> WithPath(this DiffResult result, string pathPrefix)
     {
+        if (result == null) throw new ArgumentNullException(nameof(result));
+        if (pathPrefix == null) throw new ArgumentNullException(nameof(pathPrefix));
         return result.Differences.Where(d => d.PropertyPath.StartsWith(pathPrefix, StringComparison.Ordinal));
     }
 }

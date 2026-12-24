@@ -1,3 +1,4 @@
+using SmartObjectDiffKit.Comparers;
 using System.Linq.Expressions;
 
 namespace SmartObjectDiffKit.Configuration;
@@ -10,7 +11,7 @@ public sealed class DiffBuilder
     private readonly DiffOptions _options = new();
 
     /// <summary>
-    /// Ignores a property by name during comparison.
+    /// Ignores every property or field with the given name, whatever type declares it.
     /// </summary>
     /// <param name="propertyName">The name of the property to ignore.</param>
     /// <returns>The current builder instance.</returns>
@@ -24,25 +25,27 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Ignores a property by expression during comparison.
+    /// Ignores a property or field of a specific type and of the types derived from it.
     /// </summary>
     /// <typeparam name="T">The type containing the property.</typeparam>
-    /// <param name="expression">An expression selecting the property to ignore.</param>
+    /// <param name="expression">An expression selecting the property to ignore, such as <c>x => x.Id</c>.</param>
     /// <returns>The current builder instance.</returns>
     public DiffBuilder IgnoreProperty<T>(Expression<Func<T, object?>> expression)
     {
         if (expression == null)
             throw new ArgumentNullException(nameof(expression));
 
-        var memberName = GetMemberName(expression);
-        _options.IgnoredPropertyNames.Add(memberName);
+        _options.IgnoredMembers.Add(GetMember(expression));
         return this;
     }
 
     /// <summary>
     /// Ignores properties matching a predicate.
     /// </summary>
-    /// <param name="predicate">A predicate that receives property name and declaring type.</param>
+    /// <param name="predicate">
+    /// A predicate that receives the property name and the type of the object being compared. Its result is cached,
+    /// so it must always return the same result for the same arguments.
+    /// </param>
     /// <returns>The current builder instance.</returns>
     public DiffBuilder IgnoreProperty(Func<string, Type, bool> predicate)
     {
@@ -54,7 +57,7 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Ignores collection order during comparison.
+    /// Ignores collection order during comparison. Sets are always compared without regard to order.
     /// </summary>
     /// <returns>The current builder instance.</returns>
     public DiffBuilder IgnoreCollectionOrder()
@@ -80,7 +83,6 @@ public sealed class DiffBuilder
     public DiffBuilder CaseInsensitive()
     {
         _options.CaseInsensitiveStrings = true;
-        _options.StringComparison = StringComparison.OrdinalIgnoreCase;
         return this;
     }
 
@@ -105,7 +107,7 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Ignores properties with null values.
+    /// Ignores a property when its value is null on either side.
     /// </summary>
     /// <returns>The current builder instance.</returns>
     public DiffBuilder IgnoreNullValues()
@@ -115,7 +117,7 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Ignores properties with default values.
+    /// Ignores a property when it has the default value of its type, such as 0 or null, on either side.
     /// </summary>
     /// <returns>The current builder instance.</returns>
     public DiffBuilder IgnoreDefaultValues()
@@ -135,7 +137,8 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Sets the maximum depth for object graph traversal.
+    /// Sets the maximum depth for object graph traversal. The default is 32.
+    /// Values nested more deeply are not compared, which <see cref="DiffResult.IsTruncated"/> reports.
     /// </summary>
     /// <param name="depth">The maximum depth.</param>
     /// <returns>The current builder instance.</returns>
@@ -149,7 +152,21 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Uses culture-aware string comparison.
+    /// Stops the comparison once the given number of differences has been found. The default is unlimited.
+    /// </summary>
+    /// <param name="count">The maximum number of differences to report.</param>
+    /// <returns>The current builder instance.</returns>
+    public DiffBuilder MaxDifferences(int count)
+    {
+        if (count < 1)
+            throw new ArgumentOutOfRangeException(nameof(count), "Maximum differences must be at least 1.");
+
+        _options.MaxDifferences = count;
+        return this;
+    }
+
+    /// <summary>
+    /// Compares strings by the rules of a culture instead of by their character codes.
     /// </summary>
     /// <param name="culture">The culture to use.</param>
     /// <returns>The current builder instance.</returns>
@@ -160,7 +177,7 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Registers a custom comparer for a specific type.
+    /// Registers a custom comparer for a specific type. It is used for values of exactly that type, not of derived types.
     /// </summary>
     /// <typeparam name="T">The type to compare.</typeparam>
     /// <param name="comparer">The custom comparer.</param>
@@ -170,8 +187,23 @@ public sealed class DiffBuilder
         if (comparer == null)
             throw new ArgumentNullException(nameof(comparer));
 
-        _options.CustomComparers[typeof(T)] = comparer;
+        // A nullable value is seen as its underlying type once it is boxed.
+        _options.CustomComparers[Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T)] = comparer;
         return this;
+    }
+
+    /// <summary>
+    /// Registers a strongly typed comparer for a specific type. It is used for values of exactly that type, not of derived types.
+    /// </summary>
+    /// <typeparam name="T">The type to compare.</typeparam>
+    /// <param name="comparer">The comparer.</param>
+    /// <returns>The current builder instance.</returns>
+    public DiffBuilder UseComparer<T>(IValueComparer<T> comparer)
+    {
+        if (comparer == null)
+            throw new ArgumentNullException(nameof(comparer));
+
+        return UseComparer<T>(new ValueComparerAdapter<T>(comparer));
     }
 
     /// <summary>
@@ -186,12 +218,12 @@ public sealed class DiffBuilder
     }
 
     /// <summary>
-    /// Builds the configured <see cref="ObjectDiffer"/> instance.
+    /// Builds an <see cref="ObjectDiffer"/> with the current configuration. Later changes to this builder do not affect it.
     /// </summary>
     /// <returns>A configured <see cref="ObjectDiffer"/>.</returns>
     public ObjectDiffer Build()
     {
-        return new ObjectDiffer(_options);
+        return new ObjectDiffer(_options.Clone());
     }
 
     /// <summary>
@@ -202,19 +234,25 @@ public sealed class DiffBuilder
     /// <returns>The diff result.</returns>
     public DiffResult Compare(object? expected, object? actual)
     {
-        return Build().Compare(expected, actual);
+        // The options cannot change while this temporary instance is in use, so they are not copied.
+        return new ObjectDiffer(_options).Compare(expected, actual);
     }
 
-    private static string GetMemberName<T>(Expression<Func<T, object?>> expression)
+    private static (Type Type, string Name) GetMember<T>(Expression<Func<T, object?>> expression)
     {
         var body = expression.Body;
 
         if (body is UnaryExpression unary)
             body = unary.Operand;
 
-        if (body is MemberExpression member)
-            return member.Member.Name;
+        if (body is MemberExpression { Expression: { } owner } member)
+            return (owner.Type, member.Member.Name);
 
         throw new ArgumentException("Expression must be a member access expression.", nameof(expression));
+    }
+
+    private sealed class ValueComparerAdapter<T>(IValueComparer<T> comparer) : ICustomComparer
+    {
+        public bool AreEqual(object? x, object? y) => comparer.AreEqual((T?)x, (T?)y);
     }
 }

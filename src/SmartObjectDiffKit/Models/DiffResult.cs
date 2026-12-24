@@ -17,6 +17,21 @@ public sealed class DiffResult
         int comparedPropertyCount,
         int maximumDepth,
         DiffStatistics statistics)
+        : this(differences, elapsedTime, comparedObjectCount, comparedPropertyCount, maximumDepth, statistics, false)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="DiffResult"/> class.
+    /// </summary>
+    public DiffResult(
+        IReadOnlyList<Difference> differences,
+        TimeSpan elapsedTime,
+        int comparedObjectCount,
+        int comparedPropertyCount,
+        int maximumDepth,
+        DiffStatistics statistics,
+        bool isTruncated)
     {
         if (differences == null) throw new ArgumentNullException(nameof(differences));
 
@@ -27,12 +42,20 @@ public sealed class DiffResult
         ComparedPropertyCount = comparedPropertyCount;
         MaximumDepth = maximumDepth;
         Statistics = statistics ?? throw new ArgumentNullException(nameof(statistics));
+        IsTruncated = isTruncated;
     }
 
     /// <summary>
-    /// Gets a value indicating whether the compared objects are equal.
+    /// Gets a value indicating whether no differences were found.
+    /// When <see cref="IsTruncated"/> is true, parts of the objects that were not compared may still differ.
     /// </summary>
     public bool IsEqual => Differences.Count == 0;
+
+    /// <summary>
+    /// Gets a value indicating whether the comparison skipped part of the objects because it reached
+    /// the maximum depth or the maximum number of differences.
+    /// </summary>
+    public bool IsTruncated { get; }
 
     /// <summary>
     /// Gets the total number of differences found.
@@ -45,7 +68,7 @@ public sealed class DiffResult
     public TimeSpan ElapsedTime { get; }
 
     /// <summary>
-    /// Gets the number of objects compared.
+    /// Gets the number of values compared, counting objects, collections and simple values alike.
     /// </summary>
     public int ComparedObjectCount { get; }
 

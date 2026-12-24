@@ -3,7 +3,7 @@ namespace SmartObjectDiffKit;
 /// <summary>
 /// Specifies the display order of a property in diff reports.
 /// </summary>
-[AttributeUsage(AttributeTargets.Property, AllowMultiple = false, Inherited = true)]
+[AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, AllowMultiple = false, Inherited = true)]
 public sealed class DiffOrderAttribute : Attribute
 {
     /// <summary>

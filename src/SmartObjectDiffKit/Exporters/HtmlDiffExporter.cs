@@ -1,3 +1,5 @@
+using SmartObjectDiffKit.Infrastructure;
+using System.Net;
 using System.Text;
 
 namespace SmartObjectDiffKit.Exporters;
@@ -14,7 +16,9 @@ public sealed class HtmlDiffExporter : IDiffExporter
 
         var sb = new StringBuilder();
         sb.AppendLine("<!DOCTYPE html>");
-        sb.AppendLine("<html><head><title>Diff Report</title>");
+        sb.AppendLine("<html lang=\"en\"><head><meta charset=\"utf-8\">");
+        sb.AppendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+        sb.AppendLine("<title>Diff Report</title>");
         sb.AppendLine("<style>");
         sb.AppendLine("body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 2rem; }");
         sb.AppendLine("table { border-collapse: collapse; width: 100%; margin-top: 1rem; }");
@@ -27,8 +31,10 @@ public sealed class HtmlDiffExporter : IDiffExporter
         sb.AppendLine("<h1>Diff Report</h1>");
         sb.AppendLine("<div class=\"summary\">");
         sb.AppendLine($"<p><strong>Status:</strong> <span class=\"{(result.IsEqual ? "equal" : "different")}\">{(result.IsEqual ? "Equal" : "Different")}</span></p>");
+        if (result.IsTruncated)
+            sb.AppendLine("<p><strong>Truncated:</strong> a depth or difference limit was reached</p>");
         sb.AppendLine($"<p><strong>Differences:</strong> {result.DifferenceCount}</p>");
-        sb.AppendLine($"<p><strong>Elapsed Time:</strong> {result.ElapsedTime.TotalMilliseconds:F2}ms</p>");
+        sb.AppendLine($"<p><strong>Elapsed Time:</strong> {ValueFormatter.FormatMilliseconds(result.ElapsedTime)}ms</p>");
         sb.AppendLine($"<p><strong>Objects Compared:</strong> {result.ComparedObjectCount}</p>");
         sb.AppendLine($"<p><strong>Properties Compared:</strong> {result.ComparedPropertyCount}</p>");
         sb.AppendLine("</div>");
@@ -42,9 +48,9 @@ public sealed class HtmlDiffExporter : IDiffExporter
 
             foreach (var diff in result.Differences)
             {
-                var oldVal = System.Net.WebUtility.HtmlEncode(diff.OldValue?.ToString() ?? "(null)");
-                var newVal = System.Net.WebUtility.HtmlEncode(diff.NewValue?.ToString() ?? "(null)");
-                sb.AppendLine($"<tr><td><code>{System.Net.WebUtility.HtmlEncode(diff.PropertyPath)}</code></td>");
+                var oldVal = WebUtility.HtmlEncode(ValueFormatter.FormatOrNullText(diff.OldValue));
+                var newVal = WebUtility.HtmlEncode(ValueFormatter.FormatOrNullText(diff.NewValue));
+                sb.AppendLine($"<tr><td><code>{WebUtility.HtmlEncode(diff.PropertyPath)}</code></td>");
                 sb.AppendLine($"<td>{diff.DifferenceType}</td><td>{oldVal}</td><td>{newVal}</td>");
                 sb.AppendLine($"<td>{diff.Severity}</td></tr>");
             }
